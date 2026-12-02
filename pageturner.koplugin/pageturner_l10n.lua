@@ -25,7 +25,7 @@ local TW = {
     ["这个手势已经绑给「%s」了，请换一个"] = "這個手勢已經綁給「%s」了，請換一個",
     ["「%s」= %s"] = "「%s」= %s",
     ["请在翻页器上做出「%s」的动作\n单击 / 连按 2~3 下 / 长按都行，做完稍等"] =
-        "請在翻頁器上做出「%s」的動作（%d/%d）\n單擊 / 連按 2~3 下 / 長按都行，做完稍等",
+        "請在翻頁器上做出「%s」的動作\n單擊 / 連按 2~3 下 / 長按都行，做完稍等",
     ["本页没有想法"] = "本頁沒有想法",
     ["开"] = "開",
     ["按键"] = "按鍵",
@@ -76,7 +76,7 @@ local EN = {
     ["这个手势已经绑给「%s」了，请换一个"] = "This gesture is already bound to \"%s\", try another",
     ["「%s」= %s"] = "\"%s\" = %s",
     ["请在翻页器上做出「%s」的动作\n单击 / 连按 2~3 下 / 长按都行，做完稍等"] =
-        "Do the gesture for \"%s\" on the page turner (%d/%d)\nA click, 2-3 quick clicks or a long press all work. Wait a moment when done.",
+        "Do the gesture for \"%s\" on the page turner\nA click, 2-3 quick clicks or a long press all work. Wait a moment when done.",
     ["本页没有想法"] = "No thoughts on this page",
     ["开"] = "on",
     ["按键"] = "Keys",

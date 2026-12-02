@@ -19,7 +19,6 @@ local Device = require("device")
 local logger = require("logger")
 local ffi = require("ffi")
 require("ffi/posix_h")
-require("ffi/fbink_input_h")
 
 local Input = {}
 
@@ -97,52 +96,13 @@ local function isBuiltin(name)
 end
 
 pcall(ffi.cdef, "int open(const char *pathname, int flags);")
+pcall(ffi.cdef, "int close(int fd);")
 local O_RDONLY   = 0
 local O_NONBLOCK = 2048   -- Linux 上 ARM / x86 都是 0x800
 
---- 扫一遍系统里的键盘类输入设备。
--- 翻页器经 KHP 会变成一个 UHID 设备，混在这里面。
---
--- 两条路：先试 FBInk（原来 externalkeyboard 就是这么干的），
--- 拿不到就退回解析 /proc/bus/input/devices —— FBInk 只有电子墨水设备上才有，
--- 模拟器 / 某些机型上没有，那时候 FBInkInput 这个符号压根不存在，
--- 一访问就 "missing declaration for symbol"，整个接管就悄悄失败了。
--- cheap=true 只走 /proc/bus（不打开设备）：FBInk 的 scan 会把扫到的设备都 open 一遍，
--- 定时重扫用它的话每扫一轮就漏几个 fd。留给首次接管用。
-function Input:findKeyboards(cheap)
-    if not cheap then
-        local ok, list = pcall(function() return self:scanWithFBInk() end)
-        if ok and type(list) == "table" and #list > 0 then return list end
-    end
-    return self:scanProcBus()
-end
-
-function Input:scanWithFBInk()
-    local FBInkInput = ffi.C.FBInkInput
-    local devices = FBInkInput.scan("INPUT_KEYBOARD")
-    if not devices then return {} end
-    local out = {}
-    local n = tonumber(devices.count) or 0
-    for i = 0, n - 1 do
-        local dev = devices.devices[i]
-        if dev then
-            local name = ffi.string(dev.name)
-            -- FBInk 会把机身自带的电源键、触摸屏一起报上来，这里同样要滤掉：
-            -- 不然它们照样被接管（还多占一个 fd），状态里又变成好几个设备。
-            if not isBuiltin(name) then
-                out[#out + 1] = {
-                    event_path = ffi.string(dev.path),
-                    event_fd = tonumber(dev.fd) or -1,
-                    name = name,
-                }
-            end
-        end
-    end
-    return out
-end
-
---- 兜底：读 /proc/bus/input/devices，挑出带 event 节点、又不是机身自带的设备。
-function Input:scanProcBus()
+--- 扫一遍系统里的键盘类输入设备（读 /proc/bus/input/devices，不打开设备）。
+-- 翻页器经 KHP / btfd 会变成一个 UHID 设备，混在这里面。
+function Input:findKeyboards()
     local out = {}
     local f = io.open("/proc/bus/input/devices", "r")
     if not f then return out end
@@ -156,7 +116,6 @@ function Input:scanProcBus()
             if ev and name and not isBuiltin(name) then
                 out[#out + 1] = {
                     event_path = "/dev/input/" .. ev,
-                    event_fd = -1,
                     name = name,
                 }
             end
@@ -187,21 +146,47 @@ local function fdAlive(fd)
     return true
 end
 
---- 把已经失效的记录清掉（设备被删了但我们还记着）
+--- 把设备从 KOReader 的输入系统里真正摘掉，再清我们自己的记录。
+-- fd 登记在 KOReader 的 C 层轮询表里：只清 Lua 记录（opened_devices / keyboard_fds）或者
+-- 绕过它直接 close(fd)，表里的 fd 就成了死的，之后每次 select 都返回 EBADF(9)，
+-- 触摸和电源键的事件被它挡住 —— 表现就是界面卡死、crash.log 刷「Bad file descriptor」。
+-- Input:close 对已经被 C 层吃掉的 fd 会返回 ENODEV 并清掉映射，重复摘是安全的。
+function Input:forget(path)
+    local dev = Device.input
+    if dev and dev.opened_devices and dev.opened_devices[path] then
+        pcall(dev.close, dev, path)
+        dev.opened_devices[path] = nil
+    end
+    if self.keyboard_fds[path] then
+        self.keyboard_fds[path] = nil
+        self.connected_keyboards = math.max(0, (self.connected_keyboards or 1) - 1)
+    end
+end
+
+--- 本进程里指向已删除的 path 节点的 fd 列表（设备被重建后遗留的尸体）。
+function Input:deletedFds(path)
+    local lfs = require("libs/libkoreader-lfs")
+    local want = path .. " (deleted)"
+    local buf = ffi.new("char[256]")
+    local out = {}
+    for name in lfs.dir("/proc/self/fd") do
+        local fd = tonumber(name)
+        local n = fd and ffi.C.readlink("/proc/self/fd/" .. name, buf, 256)
+        if n and n > 0 and ffi.string(buf, n) == want then out[#out + 1] = fd end
+    end
+    return out
+end
+
+--- 把已经失效的记录摘掉（设备被删了但我们还记着）
 function Input:pruneDead()
     local n = 0
     for path, fd in pairs(self.keyboard_fds) do
         if not fdAlive(fd) then
-            self.keyboard_fds[path] = nil
+            self:forget(path)
             n = n + 1
         end
     end
-    if n > 0 then
-        local alive = 0
-        for _ in pairs(self.keyboard_fds) do alive = alive + 1 end
-        self.connected_keyboards = alive
-        logger.info("[pageturner/input] pruned " .. n .. " dead device(s)")
-    end
+    if n > 0 then logger.info("[pageturner/input] pruned " .. n .. " dead device(s)") end
     return n
 end
 
@@ -214,32 +199,24 @@ function Input:setupKeyboard(data)
     local old = self.keyboard_fds[path]
     if old then
         if fdAlive(old) then return true end      -- 真的还开着，不用重复开
-        -- 记录还在但 fd 已经死了：清掉，下面重新开一遍
-        self.keyboard_fds[path] = nil
-        self.connected_keyboards = math.max(0, (self.connected_keyboards or 1) - 1)
-        -- KOReader 那边也别再以为这个设备还开着
-        if Device.input and Device.input.opened_devices then
-            Device.input.opened_devices[path] = nil
-        end
+        -- 记录还在但 fd 已经死了：摘干净，下面重新开一遍
+        self:forget(path)
     end
 
     self:ensureEventMap()
     self:releaseSystemInput()
 
-    -- FBInk 那条路会顺便带一个已经打开的 fd；从 /proc/bus 兜底扫出来的只有路径，
-    -- 得自己开一个。
-    local fd = data.event_fd
-    if type(fd) ~= "number" or fd <= 0 then
-        fd = ffi.C.open(path, O_RDONLY + O_NONBLOCK)
-    end
-    if type(fd) ~= "number" or fd < 0 then
+    local fd = ffi.C.open(path, O_RDONLY + O_NONBLOCK)
+    if fd < 0 then
         logger.warn("[pageturner/input] cannot open device " .. tostring(path))
         return false
     end
 
-    local ok, err = pcall(function() Device.input:fdopen(fd, path, data.name) end)
-    if not ok then
-        logger.warn("[pageturner/input] fdopen failed " .. tostring(path) .. ": " .. tostring(err))
+    local ok, res = pcall(Device.input.fdopen, Device.input, fd, path, data.name)
+    if not ok or not res then
+        -- 抛错时 C 层已经替我们关了 fd；返回 nil 是 KOReader 认为这个路径已经开着，fd 得自己关。
+        if ok then ffi.C.close(fd) end
+        logger.warn("[pageturner/input] fdopen failed " .. tostring(path) .. ": " .. tostring(ok and "already open" or res))
         return false
     end
 
@@ -264,9 +241,9 @@ function Input:setupKeyboard(data)
 end
 
 --- 扫一遍，把还没接管的设备接上。启动时、守护进程拉起后、自愈时都会调。
-function Input:findAndSetupKeyboards(cheap)
+function Input:findAndSetupKeyboards()
     self:pruneDead()
-    local found = self:findKeyboards(cheap)
+    local found = self:findKeyboards()
     local n = 0
     for _, data in ipairs(found) do
         if self:setupKeyboard(data) then n = n + 1 end
@@ -283,15 +260,12 @@ function Input:onInsert(path)
         -- 我们手里的 fd 已经是死的。以前这里直接 return，新建出来的设备就再也没人
         -- 接管 —— 状态里还挂着这个设备，按下去却一个反应都没有。
         if fdAlive(old) then return end
-        self.keyboard_fds[path] = nil
-        if Device.input and Device.input.opened_devices then
-            Device.input.opened_devices[path] = nil
-        end
+        self:forget(path)
     end
     -- KHP 建出设备到它可用之间有点延迟，等一下再扫
     local UIManager = require("ui/uimanager")
     UIManager:scheduleIn(0.5, function()
-        for _, data in ipairs(self:findKeyboards(true)) do
+        for _, data in ipairs(self:findKeyboards()) do
             if data.event_path == path then
                 self:setupKeyboard(data)
                 break
@@ -303,8 +277,7 @@ end
 function Input:onRemove(path)
     if not path then return end
     if self.keyboard_fds[path] then
-        self.keyboard_fds[path] = nil
-        self.connected_keyboards = math.max(0, (self.connected_keyboards or 1) - 1)
+        self:forget(path)
         logger.info("[pageturner/input] device detached: " .. tostring(path))
     end
 end
@@ -312,12 +285,7 @@ end
 --- 休眠前放掉所有设备：休眠期间 KHP 会删掉虚拟键盘，死 fd 留在 KOReader 的轮询里，
 -- 唤醒时 poll 反复返回 ENODEV(19)，Kindle 卡死在原生锁屏。醒来后由 findAndSetupKeyboards 重新接管。
 function Input:releaseAll()
-    for path in pairs(self.keyboard_fds) do
-        pcall(Device.input.close, Device.input, path)
-        if Device.input.opened_devices then Device.input.opened_devices[path] = nil end
-    end
-    self.keyboard_fds = {}
-    self.connected_keyboards = 0
+    for path in pairs(self.keyboard_fds) do self:forget(path) end
 end
 
 --- 给外部（自愈循环、状态显示）用的查询

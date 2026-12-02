@@ -70,6 +70,7 @@ local MAX_TAPS = 3
 local LEARN = { max = MAX_TAPS, long = true } -- 录手势时什么都认
 
 local current -- 当前阅读页上的实例，按键钩子只服务它
+local active -- 最近一次 init 的实例（文件管理器或阅读页）：常驻定时器只认它，旧实例的设置 / 休眠标记早已过时
 local guard_until = 0 -- 在这个时刻之前到来的按下不再翻第二页（见 GUARD）
 local gestures = {} -- 键码 -> { max = 最大连按数, long = 有没有长按, act = { [kind] = 动作 } }
 local capture -- 绑定向导等待下一个手势的回调
@@ -196,9 +197,9 @@ function PageTurner:onMoonBluetoothOn()
     end)
 end
 
-function PageTurner:takeOverAll(cheap)
+function PageTurner:takeOverAll()
     if self._suspended then return 0 end
-    local ok, n = pcall(Input.findAndSetupKeyboards, Input, cheap)
+    local ok, n = pcall(Input.findAndSetupKeyboards, Input)
     if not ok then
         logger.warn("[pageturner] takeover failed: " .. tostring(n))
         return 0
@@ -240,7 +241,7 @@ function PageTurner:onResume()
     end
 end
 
---- 每 30 秒 cheap 扫一遍：清死 fd、接上重建的翻页器。
+--- 每 30 秒扫一遍：清死 fd、接上重建的翻页器。
 -- 有月读也要跑：只靠蓝牙状态变化会漏掉「状态仍显示连着但 HID 节点已重建」和
 -- 「空闲断连后要尽快重连」——上次省掉轮询就是屏亮着翻页失效的根因之一。
 -- 不能「接到一个就停」：机身自带设备会让第一次 >0，循环立刻退出。
@@ -249,9 +250,9 @@ function PageTurner:startRescanLoop()
     rescanning = true
     local function loop()
         UIManager:scheduleIn(30, function()
-            self:takeOverAll(true)
-            if Moon:available() and not self._suspended then
-                pcall(function() Moon:ensureConnected(self) end)
+            active:takeOverAll()
+            if Moon:available() and not active._suspended then
+                pcall(function() Moon:ensureConnected(active) end)
             end
             loop()
         end)
@@ -259,26 +260,21 @@ function PageTurner:startRescanLoop()
     loop()
 end
 
---- 设备被重建后，我们手里的 fd 还指向已删除的节点：关掉它并重新接管。
+--- 设备被重建后，我们手里的 fd 还指向已删除的节点：摘掉它并重新接管。
 function PageTurner:healFd()
     if self._suspended then return end
     local now = os.time()
     if self._last_heal_at and now - self._last_heal_at < HEAL_COOLDOWN then return end
-    local pid = ffi.C.getpid()
-    for _idx, dev in ipairs(Input:findKeyboards(true)) do
+    for _idx, dev in ipairs(Input:findKeyboards()) do
         local path = dev.event_path
-        local cmd = string.format(
-            'for f in /proc/%d/fd/*; do t=$(readlink "$f" 2>/dev/null); ' ..
-            'case "$t" in *"%s (deleted)"*) echo "${f##*/}";; esac; done 2>/dev/null',
-            pid, path:match("[^/]+$"))
-        local p = io.popen(cmd)
-        local fds = {}
-        for line in p:lines() do fds[#fds + 1] = tonumber(line) end
-        p:close()
+        local fds = Input:deletedFds(path)
         if #fds > 0 then
-            for _idx2, fd in ipairs(fds) do ffi.C.close(fd) end
-            if Device.input.opened_devices then Device.input.opened_devices[path] = nil end
-            Input:onRemove(path)
+            -- 登记在 KOReader 轮询表里的那个 fd 必须走 Input:close，直接 close 会留下 EBADF 死 fd。
+            local registered = Device.input.opened_devices[path]
+            Input:forget(path)
+            for _idx2, fd in ipairs(fds) do
+                if fd ~= registered then ffi.C.close(fd) end
+            end
             UIManager:broadcastEvent(Event:new("EvdevInputInsert", path))
             self._last_heal_at = now
             logger.info("[pageturner] healed " .. path)
@@ -292,7 +288,7 @@ function PageTurner:startFdHealLoop()
     healing = true
     local function loop()
         UIManager:scheduleIn(120, function()
-            self:healFd()
+            active:healFd()
             loop()
         end)
     end
@@ -559,6 +555,7 @@ end
 ------------------------------------------------------------------------------
 
 function PageTurner:init()
+    active = self
     self:loadSettings()
     self.ui.menu:registerToMainMenu(self)
     self:takeOverAll()
@@ -577,7 +574,7 @@ function PageTurner:init()
     end
 
     if Moon:available() then
-        -- 状态变化立刻 sync；cheap 轮询兜住漏网的重建 / 断连重连
+        -- 状态变化立刻 sync；轮询兜住漏网的重建 / 断连重连
         Moon:startWatch(self)
         Moon:sync(self)
         -- 月读自更新：没首页组件，插件起来后稍等再查（autoCheck 进程内只跑一次）

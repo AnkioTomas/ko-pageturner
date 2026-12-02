@@ -172,7 +172,7 @@ function Moon:onUserActivity(plugin)
     if self:isConnected() then
         pcall(function()
             plugin:healFd()
-            plugin:takeOverAll(true)
+            plugin:takeOverAll()
         end)
         return
     end
@@ -348,11 +348,11 @@ function Moon:sync(plugin)
         -- 「翻页器能翻」。
         pcall(function() Moon:ensureConnected(plugin) end)
         -- 连着时重新接管：翻页器待机重连会重建输入节点，旧 fd 要换掉，
-        -- 不然就是「显示连上了，按了没反应」。cheap 轮询也会补这一枪。
+        -- 不然就是「显示连上了，按了没反应」。定时轮询也会补这一枪。
         pcall(function()
             if Moon:isConnected() then
                 plugin:healFd()
-                plugin:takeOverAll(true)
+                plugin:takeOverAll()
             end
         end)
     end
